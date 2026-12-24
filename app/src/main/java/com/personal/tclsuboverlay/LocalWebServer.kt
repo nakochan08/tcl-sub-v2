@@ -51,7 +51,7 @@ class LocalWebServer(
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             try {
-                s.soTimeout = 15000
+                s.soTimeout = 30000
                 val input = BufferedInputStream(s.getInputStream())
                 val out = s.getOutputStream()
 
@@ -88,6 +88,9 @@ class LocalWebServer(
                     method == "GET" && path == "/api/files" -> {
                         sendJson(out, buildFilesJson())
                     }
+                    method == "GET" && path == "/api/fonts" -> {
+                        sendJson(out, buildFontsJson())
+                    }
                     method == "GET" && path == "/api/search" -> {
                         val q = params["q"] ?: ""
                         sendJson(out, buildSearchJson(q))
@@ -108,6 +111,40 @@ class LocalWebServer(
                                 sendJson(out, JSONObject().put("ok", true).put("name", saved.name))
                             }
                         }
+                    }
+                    method == "POST" && path == "/api/upload_font" -> {
+                        val body = readExactBytes(input, contentLength)
+                        val boundary = extractBoundary(contentType)
+                        if (boundary == null) {
+                            sendJson(out, JSONObject().put("ok", false).put("error", "업로드 형식이 올바르지 않습니다"))
+                        } else {
+                            val uploaded = extractMultipartFile(body, boundary)
+                            if (uploaded == null) {
+                                sendJson(out, JSONObject().put("ok", false).put("error", "폰트 파일을 찾지 못했습니다"))
+                            } else {
+                                val (name, data) = uploaded
+                                val lower = name.lowercase()
+                                if (!lower.endsWith(".ttf") && !lower.endsWith(".otf")) {
+                                    sendJson(out, JSONObject().put("ok", false).put("error", ".ttf 또는 .otf 파일만 올릴 수 있습니다"))
+                                } else {
+                                    val saved = SubtitleStore.saveFont(context, name, data)
+                                    val cur = OverlayController.instance?.style ?: SubtitleStore.loadStyle(context)
+                                    val updated = cur.copy(fontName = saved.name)
+                                    OverlayController.instance?.updateStyle(updated) ?: SubtitleStore.saveStyle(context, updated)
+                                    sendJson(out, JSONObject().put("ok", true).put("name", saved.name))
+                                }
+                            }
+                        }
+                    }
+                    method == "POST" && path == "/api/delete_font" -> {
+                        val name = readBodyJson(input, contentLength).optString("name")
+                        val ok = SubtitleStore.deleteFont(context, name)
+                        val cur = OverlayController.instance?.style ?: SubtitleStore.loadStyle(context)
+                        if (cur.fontName == name) {
+                            val updated = cur.copy(fontName = "")
+                            OverlayController.instance?.updateStyle(updated) ?: SubtitleStore.saveStyle(context, updated)
+                        }
+                        sendJson(out, JSONObject().put("ok", ok))
                     }
                     method == "POST" && path == "/api/play" -> {
                         val name = readBodyJson(input, contentLength).optString("name")
@@ -154,7 +191,9 @@ class LocalWebServer(
                             fontSizeSp = body.optDouble("fontSizeSp", cur.fontSizeSp.toDouble()).toFloat(),
                             bottomMarginPx = body.optInt("bottomMarginPx", cur.bottomMarginPx),
                             textColor = body.optString("textColor", cur.textColor),
-                            bgAlpha = body.optInt("bgAlpha", cur.bgAlpha)
+                            bgAlpha = body.optInt("bgAlpha", cur.bgAlpha),
+                            fontName = if (body.has("fontName")) body.optString("fontName", "") else cur.fontName,
+                            isBold = if (body.has("isBold")) body.optBoolean("isBold", true) else cur.isBold
                         )
                         OverlayController.instance?.updateStyle(updated) ?: SubtitleStore.saveStyle(context, updated)
                         sendJson(out, JSONObject().put("ok", true))
@@ -184,6 +223,8 @@ class LocalWebServer(
             .put("bottomMarginPx", style.bottomMarginPx)
             .put("textColor", style.textColor)
             .put("bgAlpha", style.bgAlpha)
+            .put("fontName", style.fontName)
+            .put("isBold", style.isBold)
     }
 
     private fun buildFilesJson(): JSONObject {
@@ -192,6 +233,14 @@ class LocalWebServer(
             arr.put(JSONObject().put("name", f.name).put("size", f.length()))
         }
         return JSONObject().put("files", arr)
+    }
+
+    private fun buildFontsJson(): JSONObject {
+        val arr = JSONArray()
+        for (f in SubtitleStore.listFonts(context)) {
+            arr.put(JSONObject().put("name", f.name).put("size", f.length()))
+        }
+        return JSONObject().put("fonts", arr)
     }
 
     private fun buildSearchJson(q: String): JSONObject {
@@ -381,6 +430,7 @@ class LocalWebServer(
   .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
   button{flex:1;min-width:60px;padding:12px 10px;border:none;border-radius:10px;background:#334155;color:#fff;font-size:15px;font-weight:700}
   button.primary{background:#2563eb}
+  button.active{background:#16a34a}
   button.danger{background:#dc2626}
   button.yellow{background:#ca8a04}
   input[type=text],input[type=file]{width:100%;padding:11px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:15px;margin-bottom:8px}
@@ -398,7 +448,7 @@ class LocalWebServer(
 </style>
 </head>
 <body>
-  <h1>HDMI 자막 리모컨</h1>
+  <h1>HDMI 자막 리모컨 v2.1</h1>
 
   <div class="card">
     <div class="title">현재 재생 중</div>
@@ -433,7 +483,7 @@ class LocalWebServer(
   <div class="card">
     <div class="title">휴대폰에서 자막 올리기 (SRT · SMI · VTT)</div>
     <input type="file" id="fileInput" accept=".srt,.smi,.sami,.vtt,text/plain">
-    <button class="primary" style="width:100%" onclick="uploadFile()">TV에 업로드</button>
+    <button class="primary" style="width:100%" onclick="uploadFile()">TV에 자막 업로드</button>
     <div class="msg" id="uploadMsg"></div>
   </div>
 
@@ -443,13 +493,26 @@ class LocalWebServer(
   </div>
 
   <div class="card">
+    <div class="title">폰트 관리 (맑은 고딕 · DX영화자막 등 .ttf / .otf)</div>
+    <input type="file" id="fontInput" accept=".ttf,.otf">
+    <button class="primary" style="width:100%" onclick="uploadFont()">TV에 폰트 업로드</button>
+    <div class="msg" id="fontMsg"></div>
+    <div id="fontList" style="margin-top:10px">불러오는 중...</div>
+  </div>
+
+  <div class="card">
     <div class="title">자막 스타일 설정</div>
     <label>글자 크기: <span id="sizeVal">28</span></label>
-    <input type="range" id="sizeRange" min="18" max="42" step="1" onchange="saveStyle()">
+    <input type="range" id="sizeRange" min="18" max="52" step="1" onchange="saveStyle()">
     <label>아래쪽 여백(위치): <span id="posVal">72</span>px</label>
-    <input type="range" id="posRange" min="20" max="240" step="4" onchange="saveStyle()">
-    <label>배경 진하기: <span id="bgVal">175</span></label>
+    <input type="range" id="posRange" min="20" max="260" step="4" onchange="saveStyle()">
+    <label>배경 진하기 (0이면 깔끔한 극장 자막): <span id="bgVal">175</span></label>
     <input type="range" id="bgRange" min="0" max="230" step="15" onchange="saveStyle()">
+    <div class="row" style="margin-top:8px">
+      <button id="boldNormalBtn" onclick="setBold(false)">보통 굵기</button>
+      <button id="boldHeavyBtn" onclick="setBold(true)">굵게</button>
+      <button class="yellow" onclick="cinemaPreset()">극장 느낌 (배경 없음)</button>
+    </div>
     <label>글자 색상</label>
     <div class="row colors">
       <button onclick="setColor('#FFFFFF')">흰색</button>
@@ -461,6 +524,8 @@ class LocalWebServer(
 
 <script>
 let curColor = '#FFFFFF';
+let curFont = '';
+let curBold = true;
 let styleInit = false;
 
 async function post(url, body){
@@ -475,6 +540,10 @@ async function refreshState(){
     document.getElementById('curText').textContent = s.currentText || (s.fileName ? '(대사 대기 중)' : '-');
     document.getElementById('toggleBtn').textContent = s.playing ? '⏸ 자막 일시정지' : '▶ 자막 재생';
     curColor = s.textColor || '#FFFFFF';
+    curFont = s.fontName || '';
+    curBold = s.isBold !== false;
+    document.getElementById('boldNormalBtn').className = curBold ? '' : 'active';
+    document.getElementById('boldHeavyBtn').className = curBold ? 'active' : '';
     if(!styleInit){
       document.getElementById('sizeRange').value = s.fontSizeSp;
       document.getElementById('sizeVal').textContent = Math.round(s.fontSizeSp);
@@ -496,6 +565,19 @@ async function loadFiles(){
     '<button class="danger" onclick="delFile(\''+escJs(f.name)+'\')">삭제</button></div>'
   ).join('');
 }
+async function loadFonts(){
+  const d = await (await fetch('/api/fonts')).json();
+  const el = document.getElementById('fontList');
+  let html = '<div class="file-item"><div class="file-name">기본 시스템 글꼴</div>'+
+    '<button class="'+(curFont===''?'active':'primary')+'" onclick="selectFont(\'\')">'+(curFont===''?'사용 중':'선택')+'</button></div>';
+  html += d.fonts.map(f => {
+    const active = curFont === f.name;
+    return '<div class="file-item"><div class="file-name">'+esc(f.name)+'</div>'+
+      '<button class="'+(active?'active':'primary')+'" onclick="selectFont(\''+escJs(f.name)+'\')">'+(active?'사용 중':'선택')+'</button>'+
+      '<button class="danger" onclick="delFont(\''+escJs(f.name)+'\')">삭제</button></div>';
+  }).join('');
+  el.innerHTML = html;
+}
 async function uploadFile(){
   const inp = document.getElementById('fileInput');
   const msg = document.getElementById('uploadMsg');
@@ -506,6 +588,28 @@ async function uploadFile(){
   const r = await (await fetch('/api/upload',{method:'POST',body:fd})).json();
   if(r.ok){ msg.textContent = '완료: '+r.name; inp.value=''; loadFiles(); }
   else { msg.textContent = '실패: '+(r.error||''); }
+}
+async function uploadFont(){
+  const inp = document.getElementById('fontInput');
+  const msg = document.getElementById('fontMsg');
+  if(!inp.files.length){ msg.textContent = '폰트 파일을 먼저 선택하세요'; return; }
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  msg.textContent = '폰트 업로드 중... (파일 크기에 따라 몇 초 걸려요)';
+  const r = await (await fetch('/api/upload_font',{method:'POST',body:fd})).json();
+  if(r.ok){ curFont = r.name; msg.textContent = '적용 완료: '+r.name; inp.value=''; loadFonts(); }
+  else { msg.textContent = '실패: '+(r.error||''); }
+}
+async function selectFont(name){
+  curFont = name;
+  await post('/api/style',{fontName:name});
+  loadFonts();
+}
+async function delFont(name){
+  if(!confirm(name+' 폰트를 삭제할까요?')) return;
+  await post('/api/delete_font',{name:name});
+  if(curFont === name) curFont = '';
+  loadFonts();
 }
 async function playFile(n){ await post('/api/play',{name:n}); refreshState(); searchCues(); }
 async function delFile(n){ if(!confirm(n+' 삭제할까요?')) return; await post('/api/delete',{name:n}); loadFiles(); }
@@ -530,6 +634,14 @@ async function searchCues(){
 }
 async function seekMs(ms){ await post('/api/seek',{ms:ms}); refreshState(); }
 function setColor(c){ curColor = c; saveStyle(); }
+function setBold(b){ curBold = b; saveStyle(); refreshState(); }
+function cinemaPreset(){
+  document.getElementById('bgRange').value = 0;
+  document.getElementById('bgVal').textContent = 0;
+  curBold = false;
+  saveStyle();
+  refreshState();
+}
 async function saveStyle(){
   const sz = parseFloat(document.getElementById('sizeRange').value);
   const mg = parseInt(document.getElementById('posRange').value,10);
@@ -537,11 +649,11 @@ async function saveStyle(){
   document.getElementById('sizeVal').textContent = Math.round(sz);
   document.getElementById('posVal').textContent = mg;
   document.getElementById('bgVal').textContent = bg;
-  await post('/api/style',{fontSizeSp:sz,bottomMarginPx:mg,bgAlpha:bg,textColor:curColor});
+  await post('/api/style',{fontSizeSp:sz,bottomMarginPx:mg,bgAlpha:bg,textColor:curColor,fontName:curFont,isBold:curBold});
 }
 function esc(s){ return s.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 function escJs(s){ return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
-refreshState(); loadFiles(); setInterval(refreshState, 800);
+refreshState().then(()=>loadFonts()); loadFiles(); setInterval(refreshState, 800);
 </script>
 </body>
 </html>

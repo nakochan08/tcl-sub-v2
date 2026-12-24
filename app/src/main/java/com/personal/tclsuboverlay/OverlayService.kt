@@ -195,9 +195,7 @@ class OverlayService : Service() {
         val view = TextView(this).apply {
             text = ""
             gravity = Gravity.CENTER
-            typeface = Typeface.DEFAULT_BOLD
             setPadding(34, 16, 34, 16)
-            setShadowLayer(5f, 0f, 2f, Color.BLACK)
             visibility = TextView.GONE
         }
 
@@ -300,19 +298,42 @@ class OverlayService : Service() {
         OverlayController.notifyChanged()
     }
 
+    private fun resolveTypeface(s: SubtitleStyle): Typeface {
+        val weight = if (s.isBold) Typeface.BOLD else Typeface.NORMAL
+        if (s.fontName.isNotEmpty()) {
+            val file = File(SubtitleStore.getFontsDir(this), SubtitleStore.sanitizeFileName(s.fontName))
+            if (file.exists()) {
+                return try {
+                    val base = Typeface.createFromFile(file)
+                    Typeface.create(base, weight)
+                } catch (_: Exception) {
+                    Typeface.create(Typeface.DEFAULT, weight)
+                }
+            }
+        }
+        return Typeface.create(Typeface.DEFAULT, weight)
+    }
+
     private fun applyStyleInternal(s: SubtitleStyle) {
         val view = subtitleView ?: return
-        view.textSize = s.fontSizeSp.coerceIn(16f, 48f)
+        view.textSize = s.fontSizeSp.coerceIn(16f, 54f)
+        view.typeface = resolveTypeface(s)
         try {
             view.setTextColor(Color.parseColor(s.textColor))
         } catch (_: Exception) {
             view.setTextColor(Color.WHITE)
         }
-        val bg = GradientDrawable().apply {
-            setColor(Color.argb(s.bgAlpha.coerceIn(0, 255), 0, 0, 0))
-            cornerRadius = 14f
+        if (s.bgAlpha <= 5) {
+            view.background = null
+            view.setShadowLayer(8f, 0f, 3f, Color.BLACK)
+        } else {
+            val bg = GradientDrawable().apply {
+                setColor(Color.argb(s.bgAlpha.coerceIn(0, 255), 0, 0, 0))
+                cornerRadius = 14f
+            }
+            view.background = bg
+            view.setShadowLayer(5f, 0f, 2f, Color.BLACK)
         }
-        view.background = bg
         layoutParams?.let { lp ->
             lp.y = s.bottomMarginPx.coerceIn(12, 320)
             try {
