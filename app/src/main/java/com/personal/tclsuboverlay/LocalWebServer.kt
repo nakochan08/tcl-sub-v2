@@ -475,7 +475,7 @@ class LocalWebServer(
 </style>
 </head>
 <body>
-  <h1>HDMI 자막 리모컨 v2.3</h1>
+  <h1>HDMI 자막 리모컨 v2.4</h1>
 
   <div class="card">
     <div class="title">현재 재생 중</div>

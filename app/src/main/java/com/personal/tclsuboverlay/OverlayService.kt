@@ -113,6 +113,7 @@ class OverlayService : Service() {
         private set
 
     private var lastAutoSaveRealtimeMs: Long = 0L
+    private var lastAppliedSp: Float = -1f
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -217,7 +218,8 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER
             setPadding(32, 14, 32, 14)
             includeFontPadding = false
-            visibility = TextView.GONE
+            maxLines = 2
+            visibility = TextView.INVISIBLE
         }
 
         val childParams = FrameLayout.LayoutParams(
@@ -234,19 +236,20 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Full screen width prevents premature 3-line wrapping on wide Korean fonts
+        // Fixed overlay window height prevents Android TV WindowManager relayout jump-up on cue changes
+        val fixedHeightPx = maxOf((resources.displayMetrics.heightPixels * 0.48f).toInt(), 520)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            fixedHeightPx,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = style.bottomMarginPx
+            y = 0
+            windowAnimations = 0
         }
 
         containerView = container
@@ -335,7 +338,7 @@ class OverlayService : Service() {
         lastRenderedText = ""
         handler.post {
             subtitleView?.text = ""
-            subtitleView?.visibility = TextView.GONE
+            subtitleView?.visibility = TextView.INVISIBLE
         }
         OverlayController.notifyChanged()
     }
@@ -389,45 +392,49 @@ class OverlayService : Service() {
             view.background = bg
             view.setShadowLayer(5f, 0f, 2f, Color.BLACK)
         }
-        layoutParams?.let { lp ->
-            lp.y = s.bottomMarginPx.coerceIn(12, 320)
-            try {
-                windowManager?.updateViewLayout(container, lp)
-            } catch (_: Exception) {
-            }
-        }
+        container.setPadding(0, 0, 0, s.bottomMarginPx.coerceIn(12, 320))
+        lastAppliedSp = s.fontSizeSp.coerceIn(16f, 54f)
     }
 
     // Auto-scales only the current cue slightly if a single line is wider than 92% of the TV screen
     private fun applyFittedTextSize(text: String) {
         val view = subtitleView ?: return
         val targetSp = style.fontSizeSp.coerceIn(16f, 54f)
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
-        if (text.isEmpty()) return
-
-        val screenWidthPx = resources.displayMetrics.widthPixels
-        val maxTextWidthPx = (screenWidthPx * 0.92f) - view.paddingLeft - view.paddingRight
-        if (maxTextWidthPx <= 100f) return
-
-        val lines = text.split("\n")
-        val paint = view.paint
-        var maxLineWidth = 0f
-        for (ln in lines) {
-            val w = paint.measureText(ln)
-            if (w > maxLineWidth) maxLineWidth = w
+        var finalSp = targetSp
+        if (text.isNotEmpty()) {
+            val screenWidthPx = resources.displayMetrics.widthPixels
+            val maxTextWidthPx = (screenWidthPx * 0.92f) - view.paddingLeft - view.paddingRight
+            if (maxTextWidthPx > 100f) {
+                val basePaint = android.graphics.Paint(view.paint)
+                basePaint.textSize = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    targetSp,
+                    resources.displayMetrics
+                )
+                val lines = text.split("\n")
+                var maxLineWidth = 0f
+                for (ln in lines) {
+                    val w = basePaint.measureText(ln)
+                    if (w > maxLineWidth) maxLineWidth = w
+                }
+                if (maxLineWidth > maxTextWidthPx) {
+                    val scale = (maxTextWidthPx / maxLineWidth).coerceIn(0.65f, 1f)
+                    finalSp = targetSp * scale
+                }
+            }
         }
-        if (maxLineWidth > maxTextWidthPx) {
-            val scale = (maxTextWidthPx / maxLineWidth).coerceIn(0.65f, 1f)
-            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp * scale)
+        if (kotlin.math.abs(finalSp - lastAppliedSp) > 0.25f) {
+            lastAppliedSp = finalSp
+            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, finalSp)
         }
     }
 
     private fun updateDisplayedCue() {
         val view = subtitleView ?: return
         if (!isOverlayVisible || cues.isEmpty()) {
-            if (view.visibility != TextView.GONE) {
+            if (view.visibility != TextView.INVISIBLE) {
+                view.visibility = TextView.INVISIBLE
                 view.text = ""
-                view.visibility = TextView.GONE
             }
             lastRenderedText = ""
             return
@@ -438,8 +445,8 @@ class OverlayService : Service() {
         if (text != lastRenderedText) {
             lastRenderedText = text
             if (text.isEmpty()) {
+                view.visibility = TextView.INVISIBLE
                 view.text = ""
-                view.visibility = TextView.GONE
             } else {
                 applyFittedTextSize(text)
                 view.text = text

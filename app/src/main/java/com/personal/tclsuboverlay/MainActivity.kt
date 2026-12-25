@@ -39,7 +39,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "HDMI 자막 v2.3"
+            text = "HDMI 자막 v2.4"
             textSize = 28f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, 8)
