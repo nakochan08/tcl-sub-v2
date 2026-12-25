@@ -147,8 +147,18 @@ class LocalWebServer(
                         sendJson(out, JSONObject().put("ok", ok))
                     }
                     method == "POST" && path == "/api/play" -> {
-                        val name = readBodyJson(input, contentLength).optString("name")
-                        val ok = OverlayController.instance?.loadAndStart(name) ?: false
+                        val body = readBodyJson(input, contentLength)
+                        val name = body.optString("name")
+                        val startMs = if (body.optBoolean("resume", false)) {
+                            SubtitleStore.getSavedPositionMs(context, name)
+                        } else {
+                            body.optLong("startMs", 0L)
+                        }
+                        val ok = OverlayController.instance?.loadAndStart(name, startMs) ?: false
+                        sendJson(out, JSONObject().put("ok", ok))
+                    }
+                    method == "POST" && path == "/api/resume" -> {
+                        val ok = OverlayController.instance?.resumeLast() ?: false
                         sendJson(out, JSONObject().put("ok", ok))
                     }
                     method == "POST" && path == "/api/toggle" -> {
@@ -191,6 +201,7 @@ class LocalWebServer(
                             fontSizeSp = body.optDouble("fontSizeSp", cur.fontSizeSp.toDouble()).toFloat(),
                             bottomMarginPx = body.optInt("bottomMarginPx", cur.bottomMarginPx),
                             textColor = body.optString("textColor", cur.textColor),
+                            textAlpha = body.optInt("textAlpha", cur.textAlpha).coerceIn(102, 255),
                             bgAlpha = body.optInt("bgAlpha", cur.bgAlpha),
                             fontName = if (body.has("fontName")) body.optString("fontName", "") else cur.fontName,
                             isBold = if (body.has("isBold")) body.optBoolean("isBold", true) else cur.isBold
@@ -211,6 +222,8 @@ class LocalWebServer(
         val svc = OverlayController.instance
         val style = svc?.style ?: SubtitleStore.loadStyle(context)
         val pos = svc?.getCurrentPositionMs() ?: 0L
+        val lastFile = SubtitleStore.getLastFileName(context) ?: ""
+        val lastSavedPos = if (lastFile.isNotEmpty()) SubtitleStore.getSavedPositionMs(context, lastFile) else 0L
         return JSONObject()
             .put("fileName", svc?.currentFileName ?: "")
             .put("playing", svc?.isPlaying ?: false)
@@ -222,15 +235,29 @@ class LocalWebServer(
             .put("fontSizeSp", style.fontSizeSp.toDouble())
             .put("bottomMarginPx", style.bottomMarginPx)
             .put("textColor", style.textColor)
+            .put("textAlpha", style.textAlpha)
             .put("bgAlpha", style.bgAlpha)
             .put("fontName", style.fontName)
             .put("isBold", style.isBold)
+            .put("lastFileName", lastFile)
+            .put("lastSavedPosMs", lastSavedPos)
+            .put("lastSavedPosText", SubtitleParser.formatMs(lastSavedPos))
     }
 
     private fun buildFilesJson(): JSONObject {
         val arr = JSONArray()
         for (f in SubtitleStore.listFiles(context)) {
-            arr.put(JSONObject().put("name", f.name).put("size", f.length()))
+            val savedPos = SubtitleStore.getSavedPositionMs(context, f.name)
+            val playedAt = SubtitleStore.getLastPlayedAt(context, f.name)
+            arr.put(
+                JSONObject()
+                    .put("name", f.name)
+                    .put("size", f.length())
+                    .put("lastPlayed", playedAt)
+                    .put("modified", f.lastModified())
+                    .put("savedPosMs", savedPos)
+                    .put("savedPosText", SubtitleParser.formatMs(savedPos))
+            )
         }
         return JSONObject().put("files", arr)
     }
@@ -448,13 +475,16 @@ class LocalWebServer(
 </style>
 </head>
 <body>
-  <h1>HDMI 자막 리모컨 v2.1</h1>
+  <h1>HDMI 자막 리모컨 v2.3</h1>
 
   <div class="card">
     <div class="title">현재 재생 중</div>
     <div class="now" id="fileName">선택된 자막 없음</div>
     <div class="time" id="posText">00:00:00</div>
     <div class="sub" id="curText">-</div>
+    <div id="resumeWrap" style="display:none;margin-top:10px">
+      <button class="active" style="width:100%" id="resumeBtn" onclick="resumeLast()">▶ 이어보기</button>
+    </div>
     <div class="row" style="margin-top:10px">
       <button class="primary" id="toggleBtn" onclick="togglePlay()">▶ 재생 / 일시정지</button>
       <button class="danger" onclick="stopSub()">자막 끄기</button>
@@ -464,6 +494,10 @@ class LocalWebServer(
       <button onclick="shift(-500)">-0.5초</button>
       <button onclick="shift(500)">+0.5초</button>
       <button onclick="shift(5000)">+5초</button>
+    </div>
+    <div class="row">
+      <button onclick="shift(-100)">-0.1초 (미세)</button>
+      <button onclick="shift(100)">+0.1초 (미세)</button>
     </div>
   </div>
 
@@ -488,7 +522,12 @@ class LocalWebServer(
   </div>
 
   <div class="card">
-    <div class="title">TV 자막 보관함 (오프라인 저장)</div>
+    <div class="title">TV 자막 보관함</div>
+    <input type="text" id="fileSearch" placeholder="자막 파일 이름 검색" oninput="renderFiles()">
+    <div class="row">
+      <button id="sortRecentBtn" class="active" onclick="setSort('recent')">최근 본 순</button>
+      <button id="sortNameBtn" onclick="setSort('name')">이름 순</button>
+    </div>
     <div id="fileList">불러오는 중...</div>
   </div>
 
@@ -502,8 +541,10 @@ class LocalWebServer(
 
   <div class="card">
     <div class="title">자막 스타일 설정</div>
-    <label>글자 크기: <span id="sizeVal">28</span></label>
+    <label>글자 크기: <span id="sizeVal">30</span></label>
     <input type="range" id="sizeRange" min="18" max="52" step="1" onchange="saveStyle()">
+    <label>글자 밝기 (야간 눈부심 방지): <span id="alphaVal">100</span>%</label>
+    <input type="range" id="alphaRange" min="40" max="100" step="5" onchange="saveStyle()">
     <label>아래쪽 여백(위치): <span id="posVal">72</span>px</label>
     <input type="range" id="posRange" min="20" max="260" step="4" onchange="saveStyle()">
     <label>배경 진하기 (0이면 깔끔한 극장 자막): <span id="bgVal">175</span></label>
@@ -511,11 +552,18 @@ class LocalWebServer(
     <div class="row" style="margin-top:8px">
       <button id="boldNormalBtn" onclick="setBold(false)">보통 굵기</button>
       <button id="boldHeavyBtn" onclick="setBold(true)">굵게</button>
-      <button class="yellow" onclick="cinemaPreset()">극장 느낌 (배경 없음)</button>
     </div>
-    <label>글자 색상</label>
+    <div class="row">
+      <button class="yellow" onclick="cinemaPreset()">극장 느낌 (배경 없음)</button>
+      <button onclick="nightPreset()">야간 눈부심 방지 모드</button>
+    </div>
+    <label>글자 색상 · 밝기 톤</label>
     <div class="row colors">
       <button onclick="setColor('#FFFFFF')">흰색</button>
+      <button style="color:#dcdcdc" onclick="setColor('#DCDCDC')">영화관 회색</button>
+      <button style="color:#b0b0b0" onclick="setColor('#B0B0B0')">야간 다크</button>
+    </div>
+    <div class="row colors">
       <button style="color:#fde047" onclick="setColor('#FDE047')">노란색</button>
       <button style="color:#7dd3fc" onclick="setColor('#7DD3FC')">하늘색</button>
       <button style="color:#86efac" onclick="setColor('#86EFAC')">연두색</button>
@@ -524,9 +572,12 @@ class LocalWebServer(
 
 <script>
 let curColor = '#FFFFFF';
+let curAlpha = 255;
 let curFont = '';
 let curBold = true;
 let styleInit = false;
+let cachedFiles = [];
+let sortMode = 'recent';
 
 async function post(url, body){
   const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -539,7 +590,15 @@ async function refreshState(){
     document.getElementById('posText').textContent = s.posText;
     document.getElementById('curText').textContent = s.currentText || (s.fileName ? '(대사 대기 중)' : '-');
     document.getElementById('toggleBtn').textContent = s.playing ? '⏸ 자막 일시정지' : '▶ 자막 재생';
+    const rw = document.getElementById('resumeWrap');
+    if(!s.visible && s.lastFileName && s.lastSavedPosMs >= 3000){
+      rw.style.display = 'block';
+      document.getElementById('resumeBtn').textContent = '▶ 이어보기: ' + s.lastFileName + ' (' + s.lastSavedPosText + ')';
+    } else {
+      rw.style.display = 'none';
+    }
     curColor = s.textColor || '#FFFFFF';
+    curAlpha = typeof s.textAlpha === 'number' ? s.textAlpha : 255;
     curFont = s.fontName || '';
     curBold = s.isBold !== false;
     document.getElementById('boldNormalBtn').className = curBold ? '' : 'active';
@@ -547,6 +606,9 @@ async function refreshState(){
     if(!styleInit){
       document.getElementById('sizeRange').value = s.fontSizeSp;
       document.getElementById('sizeVal').textContent = Math.round(s.fontSizeSp);
+      const pct = Math.round((curAlpha / 255) * 100 / 5) * 5;
+      document.getElementById('alphaRange').value = Math.min(100, Math.max(40, pct));
+      document.getElementById('alphaVal').textContent = Math.min(100, Math.max(40, pct));
       document.getElementById('posRange').value = s.bottomMarginPx;
       document.getElementById('posVal').textContent = s.bottomMarginPx;
       document.getElementById('bgRange').value = s.bgAlpha;
@@ -555,15 +617,42 @@ async function refreshState(){
     }
   }catch(e){}
 }
+function setSort(mode){
+  sortMode = mode;
+  document.getElementById('sortRecentBtn').className = mode === 'recent' ? 'active' : '';
+  document.getElementById('sortNameBtn').className = mode === 'name' ? 'active' : '';
+  renderFiles();
+}
+function renderFiles(){
+  const el = document.getElementById('fileList');
+  const q = (document.getElementById('fileSearch').value || '').trim().toLowerCase();
+  let list = cachedFiles.slice();
+  if(q){
+    list = list.filter(f => f.name.toLowerCase().includes(q));
+  }
+  if(sortMode === 'name'){
+    list.sort((a,b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  } else {
+    list.sort((a,b) => ((b.lastPlayed||0) - (a.lastPlayed||0)) || ((b.modified||0) - (a.modified||0)));
+  }
+  if(!list.length){
+    el.innerHTML = '<div class="sub">' + (q ? '검색 결과가 없습니다' : '아직 올린 자막이 없습니다') + '</div>';
+    return;
+  }
+  el.innerHTML = list.map(f => {
+    const canResume = (f.savedPosMs || 0) >= 3000;
+    const badge = canResume ? ' <span style="color:#fde047;font-size:12px">[' + esc(f.savedPosText) + ']</span>' : '';
+    const rbtn = canResume ? '<button class="active" onclick="playFile(\''+escJs(f.name)+'\',true)">이어보기</button>' : '';
+    return '<div class="file-item"><div class="file-name">'+esc(f.name)+badge+'</div>'+
+      rbtn+
+      '<button class="primary" onclick="playFile(\''+escJs(f.name)+'\',false)">처음부터</button>'+
+      '<button class="danger" onclick="delFile(\''+escJs(f.name)+'\')">삭제</button></div>';
+  }).join('');
+}
 async function loadFiles(){
   const d = await (await fetch('/api/files')).json();
-  const el = document.getElementById('fileList');
-  if(!d.files.length){ el.innerHTML = '<div class="sub">아직 올린 자막이 없습니다</div>'; return; }
-  el.innerHTML = d.files.map(f =>
-    '<div class="file-item"><div class="file-name">'+esc(f.name)+'</div>'+
-    '<button class="primary" onclick="playFile(\''+escJs(f.name)+'\')">재생</button>'+
-    '<button class="danger" onclick="delFile(\''+escJs(f.name)+'\')">삭제</button></div>'
-  ).join('');
+  cachedFiles = d.files || [];
+  renderFiles();
 }
 async function loadFonts(){
   const d = await (await fetch('/api/fonts')).json();
@@ -611,11 +700,12 @@ async function delFont(name){
   if(curFont === name) curFont = '';
   loadFonts();
 }
-async function playFile(n){ await post('/api/play',{name:n}); refreshState(); searchCues(); }
+async function resumeLast(){ await post('/api/resume'); refreshState(); loadFiles(); searchCues(); }
+async function playFile(n, resume){ await post('/api/play',{name:n,resume:!!resume}); refreshState(); loadFiles(); searchCues(); }
 async function delFile(n){ if(!confirm(n+' 삭제할까요?')) return; await post('/api/delete',{name:n}); loadFiles(); }
-async function togglePlay(){ await post('/api/toggle'); refreshState(); }
+async function togglePlay(){ await post('/api/toggle'); refreshState(); loadFiles(); }
 async function shift(ms){ await post('/api/shift',{deltaMs:ms}); refreshState(); }
-async function stopSub(){ await post('/api/stop'); refreshState(); }
+async function stopSub(){ await post('/api/stop'); refreshState(); loadFiles(); }
 async function jumpTime(){
   const v = document.getElementById('timeInput').value.trim();
   if(!v) return;
@@ -642,14 +732,28 @@ function cinemaPreset(){
   saveStyle();
   refreshState();
 }
+function nightPreset(){
+  document.getElementById('bgRange').value = 0;
+  document.getElementById('bgVal').textContent = 0;
+  document.getElementById('alphaRange').value = 85;
+  document.getElementById('alphaVal').textContent = 85;
+  curColor = '#DCDCDC';
+  curBold = false;
+  saveStyle();
+  refreshState();
+}
 async function saveStyle(){
   const sz = parseFloat(document.getElementById('sizeRange').value);
+  const pct = parseInt(document.getElementById('alphaRange').value,10);
+  const alpha = Math.round(Math.min(100, Math.max(40, pct)) * 2.55);
   const mg = parseInt(document.getElementById('posRange').value,10);
   const bg = parseInt(document.getElementById('bgRange').value,10);
+  curAlpha = alpha;
   document.getElementById('sizeVal').textContent = Math.round(sz);
+  document.getElementById('alphaVal').textContent = pct;
   document.getElementById('posVal').textContent = mg;
   document.getElementById('bgVal').textContent = bg;
-  await post('/api/style',{fontSizeSp:sz,bottomMarginPx:mg,bgAlpha:bg,textColor:curColor,fontName:curFont,isBold:curBold});
+  await post('/api/style',{fontSizeSp:sz,textAlpha:alpha,bottomMarginPx:mg,bgAlpha:bg,textColor:curColor,fontName:curFont,isBold:curBold});
 }
 function esc(s){ return s.replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 function escJs(s){ return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }

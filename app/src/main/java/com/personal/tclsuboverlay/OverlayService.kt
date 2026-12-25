@@ -16,8 +16,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.TextView
 import java.io.File
 
@@ -34,10 +37,11 @@ object OverlayController {
         }
     }
 
-    fun startServiceAndPlay(context: Context, fileName: String) {
+    fun startServiceAndPlay(context: Context, fileName: String, startMs: Long = 0L) {
         val intent = Intent(context, OverlayService::class.java).apply {
             action = OverlayService.ACTION_PLAY_FILE
             putExtra(OverlayService.EXTRA_FILE_NAME, fileName)
+            putExtra(OverlayService.EXTRA_START_MS, startMs)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
@@ -69,9 +73,11 @@ class OverlayService : Service() {
         const val ACTION_ENSURE_RUNNING = "com.personal.tclsuboverlay.ENSURE_RUNNING"
         const val ACTION_PLAY_FILE = "com.personal.tclsuboverlay.PLAY_FILE"
         const val EXTRA_FILE_NAME = "file_name"
+        const val EXTRA_START_MS = "start_ms"
     }
 
     private var windowManager: WindowManager? = null
+    private var containerView: FrameLayout? = null
     private var subtitleView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -106,9 +112,18 @@ class OverlayService : Service() {
     var lastRenderedText: String = ""
         private set
 
+    private var lastAutoSaveRealtimeMs: Long = 0L
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateDisplayedCue()
+            if (isPlaying && currentFileName != null) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastAutoSaveRealtimeMs >= 5000L) {
+                    lastAutoSaveRealtimeMs = now
+                    persistCurrentPosition()
+                }
+            }
             handler.postDelayed(this, 60L)
         }
     }
@@ -129,23 +144,26 @@ class OverlayService : Service() {
         if (intent?.action == ACTION_PLAY_FILE) {
             val fileName = intent.getStringExtra(EXTRA_FILE_NAME)
             if (!fileName.isNullOrEmpty()) {
-                loadAndStart(fileName)
+                val startMs = intent.getLongExtra(EXTRA_START_MS, 0L)
+                loadAndStart(fileName, startMs)
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        persistCurrentPosition()
         handler.removeCallbacks(tickRunnable)
         OverlayController.webServer?.stop()
         OverlayController.webServer = null
         OverlayController.instance = null
-        subtitleView?.let { v ->
+        containerView?.let { v ->
             try {
                 windowManager?.removeView(v)
             } catch (_: Exception) {
             }
         }
+        containerView = null
         subtitleView = null
         super.onDestroy()
     }
@@ -192,12 +210,22 @@ class OverlayService : Service() {
     private fun initOverlayView() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
+        val container = FrameLayout(this)
+
         val view = TextView(this).apply {
             text = ""
             gravity = Gravity.CENTER
-            setPadding(34, 16, 34, 16)
+            setPadding(32, 14, 32, 14)
+            includeFontPadding = false
             visibility = TextView.GONE
         }
+
+        val childParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        )
+        container.addView(view, childParams)
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -206,8 +234,9 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        // Full screen width prevents premature 3-line wrapping on wide Korean fonts
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -220,11 +249,12 @@ class OverlayService : Service() {
             y = style.bottomMarginPx
         }
 
+        containerView = container
         subtitleView = view
         layoutParams = params
         applyStyleInternal(style)
         try {
-            windowManager?.addView(view, params)
+            windowManager?.addView(container, params)
         } catch (_: Exception) {
         }
     }
@@ -237,18 +267,32 @@ class OverlayService : Service() {
         }
     }
 
-    fun loadAndStart(fileName: String): Boolean {
+    private fun persistCurrentPosition() {
+        val name = currentFileName ?: return
+        if (cues.isEmpty()) return
+        SubtitleStore.savePlaybackState(this, name, getCurrentPositionMs())
+    }
+
+    fun resumeLast(): Boolean {
+        val last = SubtitleStore.getLastFileName(this) ?: return false
+        val savedPos = SubtitleStore.getSavedPositionMs(this, last)
+        return loadAndStart(last, savedPos)
+    }
+
+    fun loadAndStart(fileName: String, startMs: Long = 0L): Boolean {
         val file = File(SubtitleStore.getSubsDir(this), SubtitleStore.sanitizeFileName(fileName))
         if (!file.exists()) return false
         val parsed = SubtitleParser.parseFile(file)
         if (parsed.isEmpty()) return false
         cues = parsed
         currentFileName = file.name
-        SubtitleStore.setLastFileName(this, file.name)
-        basePositionMs = 0L
+        basePositionMs = maxOf(0L, startMs)
         anchorRealtimeMs = SystemClock.elapsedRealtime()
+        lastAutoSaveRealtimeMs = anchorRealtimeMs
+        SubtitleStore.savePlaybackState(this, file.name, basePositionMs)
         isPlaying = true
         isOverlayVisible = true
+        lastRenderedText = ""
         handler.post { updateDisplayedCue() }
         OverlayController.notifyChanged()
         return true
@@ -259,8 +303,10 @@ class OverlayService : Service() {
         if (isPlaying) {
             basePositionMs = getCurrentPositionMs()
             isPlaying = false
+            persistCurrentPosition()
         } else {
             anchorRealtimeMs = SystemClock.elapsedRealtime()
+            lastAutoSaveRealtimeMs = anchorRealtimeMs
             isPlaying = true
         }
         OverlayController.notifyChanged()
@@ -275,12 +321,15 @@ class OverlayService : Service() {
     fun seekToMs(targetMs: Long) {
         basePositionMs = maxOf(0L, targetMs)
         anchorRealtimeMs = SystemClock.elapsedRealtime()
+        lastAutoSaveRealtimeMs = anchorRealtimeMs
+        persistCurrentPosition()
         isOverlayVisible = cues.isNotEmpty()
         handler.post { updateDisplayedCue() }
         OverlayController.notifyChanged()
     }
 
     fun clearPlayback() {
+        persistCurrentPosition()
         isPlaying = false
         isOverlayVisible = false
         lastRenderedText = ""
@@ -294,7 +343,10 @@ class OverlayService : Service() {
     fun updateStyle(newStyle: SubtitleStyle) {
         style = newStyle
         SubtitleStore.saveStyle(this, newStyle)
-        handler.post { applyStyleInternal(newStyle) }
+        handler.post {
+            applyStyleInternal(newStyle)
+            applyFittedTextSize(lastRenderedText)
+        }
         OverlayController.notifyChanged()
     }
 
@@ -316,12 +368,15 @@ class OverlayService : Service() {
 
     private fun applyStyleInternal(s: SubtitleStyle) {
         val view = subtitleView ?: return
-        view.textSize = s.fontSizeSp.coerceIn(16f, 54f)
+        val container = containerView ?: return
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, s.fontSizeSp.coerceIn(16f, 54f))
         view.typeface = resolveTypeface(s)
+        val alpha = s.textAlpha.coerceIn(102, 255)
         try {
-            view.setTextColor(Color.parseColor(s.textColor))
+            val rgb = Color.parseColor(s.textColor)
+            view.setTextColor(Color.argb(alpha, Color.red(rgb), Color.green(rgb), Color.blue(rgb)))
         } catch (_: Exception) {
-            view.setTextColor(Color.WHITE)
+            view.setTextColor(Color.argb(alpha, 255, 255, 255))
         }
         if (s.bgAlpha <= 5) {
             view.background = null
@@ -337,9 +392,33 @@ class OverlayService : Service() {
         layoutParams?.let { lp ->
             lp.y = s.bottomMarginPx.coerceIn(12, 320)
             try {
-                windowManager?.updateViewLayout(view, lp)
+                windowManager?.updateViewLayout(container, lp)
             } catch (_: Exception) {
             }
+        }
+    }
+
+    // Auto-scales only the current cue slightly if a single line is wider than 92% of the TV screen
+    private fun applyFittedTextSize(text: String) {
+        val view = subtitleView ?: return
+        val targetSp = style.fontSizeSp.coerceIn(16f, 54f)
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
+        if (text.isEmpty()) return
+
+        val screenWidthPx = resources.displayMetrics.widthPixels
+        val maxTextWidthPx = (screenWidthPx * 0.92f) - view.paddingLeft - view.paddingRight
+        if (maxTextWidthPx <= 100f) return
+
+        val lines = text.split("\n")
+        val paint = view.paint
+        var maxLineWidth = 0f
+        for (ln in lines) {
+            val w = paint.measureText(ln)
+            if (w > maxLineWidth) maxLineWidth = w
+        }
+        if (maxLineWidth > maxTextWidthPx) {
+            val scale = (maxTextWidthPx / maxLineWidth).coerceIn(0.65f, 1f)
+            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp * scale)
         }
     }
 
@@ -362,6 +441,7 @@ class OverlayService : Service() {
                 view.text = ""
                 view.visibility = TextView.GONE
             } else {
+                applyFittedTextSize(text)
                 view.text = text
                 view.visibility = TextView.VISIBLE
             }
